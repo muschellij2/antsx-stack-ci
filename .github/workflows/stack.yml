@@ -411,6 +411,23 @@ jobs:
           r-version: release
           use-public-rspm: true
 
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.plan.outputs.antsr_repo }}
+          ref: ${{ needs.plan.outputs.antsr_sha }}
+          path: antsr-src
+          persist-credentials: false
+
+      # pak installs ANTsR's dependencies, Suggests included, plus the system
+      # libraries they need on Linux, and caches them. ITKR and ANTsRCore are
+      # ignored: they come from this run's own builds. This runs before
+      # STACK_LIB is on R_LIBS, so pak never writes into the stack library.
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: antsr-src
+          dependencies: '"all"'
+          extra-packages: any::testthat, ANTsRCore=?ignore, ITKR=?ignore
+
       - name: Set up the stack library
         shell: Rscript {0}
         run: |
@@ -431,33 +448,6 @@ jobs:
           cd "$STACK_LIB"
           for f in itkr.tgz antsrcore.tgz; do tar -xzf "$f" && rm "$f"; done
           ls
-
-      - uses: actions/checkout@v6
-        with:
-          repository: ${{ needs.plan.outputs.antsr_repo }}
-          ref: ${{ needs.plan.outputs.antsr_sha }}
-          path: antsr-src
-          persist-credentials: false
-
-      # Hard dependencies must install. Suggested packages are best effort:
-      # ANTsR's tests skip when one is missing.
-      - name: Install ANTsR's dependencies
-        shell: Rscript {0}
-        run: |
-          desc <- read.dcf("antsr-src/DESCRIPTION")
-          deps_in <- function(fields) {
-            fields <- intersect(fields, colnames(desc))
-            x <- trimws(unlist(strsplit(gsub("\\([^)]*\\)", "", desc[1, fields]), ",")))
-            setdiff(x[nzchar(x)], c("R", "ANTsRCore", "ITKR", rownames(installed.packages(priority = "base"))))
-          }
-          lib <- Sys.getenv("R_LIBS_USER")
-          hard <- deps_in(c("Depends", "Imports", "LinkingTo"))
-          install.packages(setdiff(hard, rownames(installed.packages())), lib = lib)
-          missing <- hard[!vapply(hard, requireNamespace, logical(1), quietly = TRUE)]
-          if (length(missing)) stop("could not install: ", paste(missing, collapse = ", "))
-          soft <- setdiff(deps_in("Suggests"), rownames(installed.packages()))
-          for (p in soft) tryCatch(install.packages(p, lib = lib),
-            error = function(e) message("could not install suggested package ", p))
 
       - name: Install ANTsR
         shell: Rscript {0}
