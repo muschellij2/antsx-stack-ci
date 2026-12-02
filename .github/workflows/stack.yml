@@ -418,23 +418,13 @@ jobs:
           path: antsr-src
           persist-credentials: false
 
-      # pak installs ANTsR's dependencies, Suggests included, plus the system
-      # libraries they need on Linux, and caches them. ITKR and ANTsRCore are
-      # ignored: they come from this run's own builds. This runs before
-      # STACK_LIB is on R_LIBS, so pak never writes into the stack library.
-      - uses: r-lib/actions/setup-r-dependencies@v2
-        with:
-          working-directory: antsr-src
-          dependencies: '"all"'
-          extra-packages: any::testthat, ANTsRCore=?ignore, ITKR=?ignore
-
+      # STACK_LIB isn't on R_LIBS yet, so nothing below installs into it.
       - name: Set up the stack library
         shell: Rscript {0}
         run: |
           lib <- normalizePath(file.path(Sys.getenv("RUNNER_TEMP"), "stacklib"), "/", mustWork = FALSE)
           dir.create(lib, showWarnings = FALSE)
-          cat("STACK_LIB=", lib, "\nR_LIBS=", lib, "\n", sep = "",
-              file = Sys.getenv("GITHUB_ENV"), append = TRUE)
+          cat("STACK_LIB=", lib, "\n", sep = "", file = Sys.getenv("GITHUB_ENV"), append = TRUE)
 
       - uses: actions/download-artifact@v4
         with:
@@ -448,6 +438,41 @@ jobs:
           cd "$STACK_LIB"
           for f in itkr.tgz antsrcore.tgz; do tar -xzf "$f" && rm "$f"; done
           ls
+
+      # pak can't leave out a versioned hard dependency (ANTsRCore=?ignore
+      # fails on ANTsR's "ANTsRCore (>= 0.8.6)"), so give it an explicit list:
+      # ANTsR's dependencies (Suggests included) plus ITKR's and ANTsRCore's
+      # own, without the three stack packages.
+      - name: List ANTsR's dependencies
+        id: deps
+        shell: Rscript {0}
+        run: |
+          stack <- c("ITKR", "ANTsRCore", "ANTsR")
+          deps_of <- function(file, fields) {
+            desc <- read.dcf(file)
+            fields <- intersect(fields, colnames(desc))
+            x <- trimws(unlist(strsplit(gsub("\\([^)]*\\)", "", desc[1, fields]), ",")))
+            x[nzchar(x)]
+          }
+          hard <- c("Depends", "Imports", "LinkingTo")
+          lib <- Sys.getenv("STACK_LIB")
+          pkgs <- c(deps_of("antsr-src/DESCRIPTION", c(hard, "Suggests")),
+            deps_of(file.path(lib, "ITKR", "DESCRIPTION"), hard),
+            deps_of(file.path(lib, "ANTsRCore", "DESCRIPTION"), hard), "testthat")
+          pkgs <- setdiff(unique(pkgs), c("R", stack, rownames(installed.packages(priority = "base"))))
+          cat("packages=", paste0("any::", sort(pkgs), collapse = ", "), "\n", sep = "",
+            file = Sys.getenv("GITHUB_OUTPUT"), append = TRUE)
+
+      # pak installs these with the system libraries they need on Linux, and
+      # caches them.
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: ${{ steps.deps.outputs.packages }}
+          dependencies: '"hard"'
+
+      - name: Put the stack library first on R_LIBS
+        shell: bash
+        run: echo "R_LIBS=$STACK_LIB" >> "$GITHUB_ENV"
 
       - name: Install ANTsR
         shell: Rscript {0}
