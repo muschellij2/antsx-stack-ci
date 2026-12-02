@@ -1,0 +1,491 @@
+# Build ITKR -> ANTsRCore -> ANTsR from branches, tags or commits, and run
+# ANTsRCore's R CMD check and ANTsR's tests against the result. Nothing is
+# released or committed: every package is built from source inside the run.
+#
+# What to build comes from stack.env. Run it by hand from the Actions tab
+# ("Run workflow") to override any of it for one run.
+name: stack
+
+on:
+  workflow_dispatch:
+    inputs:
+      itkr:
+        description: "ITKR as owner/repo@ref (blank: from stack.env)"
+        default: ""
+      itk_ref:
+        description: "ITK branch, tag or SHA instead of ITKR's itktag (blank: from stack.env; 'keep': ITKR's itktag)"
+        default: ""
+      antsrcore:
+        description: "ANTsRCore as owner/repo@ref (blank: from stack.env)"
+        default: ""
+      ants_ref:
+        description: "ANTs branch, tag, SHA or PR (#1234) instead of ANTsRCore's antstag (blank: from stack.env; 'keep': ANTsRCore's antstag)"
+        default: ""
+      antsr:
+        description: "ANTsR as owner/repo@ref (blank: from stack.env)"
+        default: ""
+      windows:
+        description: "Also build on Windows (slow)"
+        type: choice
+        options: ["from stack.env", "true", "false"]
+        default: "from stack.env"
+      antsrcore_check:
+        description: "R CMD check ANTsRCore (true) or only install it (false)"
+        type: choice
+        options: ["from stack.env", "true", "false"]
+        default: "from stack.env"
+  push:
+    branches: [main]
+    paths:
+      - stack.env
+      - .github/workflows/stack.yml
+
+# The jobs build code from other repositories, so the token is read-only.
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Resolve commits
+    runs-on: ubuntu-latest
+    outputs:
+      itkr_repo: ${{ steps.plan.outputs.itkr_repo }}
+      itkr_sha: ${{ steps.plan.outputs.itkr_sha }}
+      itk_sha: ${{ steps.plan.outputs.itk_sha }}
+      antsrcore_repo: ${{ steps.plan.outputs.antsrcore_repo }}
+      antsrcore_sha: ${{ steps.plan.outputs.antsrcore_sha }}
+      ants_git: ${{ steps.plan.outputs.ants_git }}
+      ants_sha: ${{ steps.plan.outputs.ants_sha }}
+      antsr_repo: ${{ steps.plan.outputs.antsr_repo }}
+      antsr_sha: ${{ steps.plan.outputs.antsr_sha }}
+      os: ${{ steps.plan.outputs.os }}
+      antsrcore_check: ${{ steps.plan.outputs.antsrcore_check }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Every OS builds the same commits: refs are resolved to SHAs once here.
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_ITKR: ${{ inputs.itkr }}
+          IN_ITK_REF: ${{ inputs.itk_ref }}
+          IN_ANTSRCORE: ${{ inputs.antsrcore }}
+          IN_ANTS_REF: ${{ inputs.ants_ref }}
+          IN_ANTSR: ${{ inputs.antsr }}
+          IN_WINDOWS: ${{ inputs.windows }}
+          IN_ANTSRCORE_CHECK: ${{ inputs.antsrcore_check }}
+        run: |
+          set -euo pipefail
+          # KEY=VALUE from stack.env, without sourcing it
+          get() { sed -n "s/^$1=//p" stack.env | tail -n 1 | sed 's/[[:space:]]*$//'; }
+          pick() {
+            if [[ -n "$1" && "$1" != "from stack.env" ]]; then echo "$1"; else get "$2"; fi
+          }
+          fail() { echo "::error::$*"; exit 1; }
+
+          # owner/repo@ref -> "owner/repo sha"
+          resolve_pkg() {
+            local spec=$1 repo ref sha
+            [[ "$spec" =~ ^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([^[:space:]]+)$ ]] ||
+              fail "'$spec' is not owner/repo@ref"
+            repo=${BASH_REMATCH[1]}; ref=${BASH_REMATCH[2]}
+            sha=$(gh api "repos/$repo/commits/$ref" -q .sha) || fail "no ref '$ref' in $repo"
+            echo "$repo $sha"
+          }
+
+          # assign first: set -e does not see a failure inside "read <<< $(...)"
+          x=$(resolve_pkg "$(pick "$IN_ITKR" ITKR)"); read -r itkr_repo itkr_sha <<< "$x"
+          x=$(resolve_pkg "$(pick "$IN_ANTSRCORE" ANTSRCORE)"); read -r antsrcore_repo antsrcore_sha <<< "$x"
+          x=$(resolve_pkg "$(pick "$IN_ANTSR" ANTSR)"); read -r antsr_repo antsr_sha <<< "$x"
+
+          itk_ref=$(pick "$IN_ITK_REF" ITK_REF)
+          [[ "$itk_ref" == keep ]] && itk_ref=
+          itk_sha=
+          if [[ -n "$itk_ref" ]]; then
+            [[ "$itk_ref" =~ ^[^[:space:]]+$ ]] || fail "bad ITK ref '$itk_ref'"
+            itk_sha=$(gh api "repos/InsightSoftwareConsortium/ITK/commits/$itk_ref" -q .sha) ||
+              fail "no ref '$itk_ref' in InsightSoftwareConsortium/ITK"
+          fi
+
+          ants_ref=$(pick "$IN_ANTS_REF" ANTS_REF)
+          [[ "$ants_ref" == keep ]] && ants_ref=
+          ants_git=; ants_sha=
+          if [[ "$ants_ref" =~ ^#?([0-9]+)$ ]]; then
+            # an ANTs pull request: its head commit, from the fork it came from
+            ants_git=$(gh api "repos/ANTsX/ANTs/pulls/${BASH_REMATCH[1]}" -q .head.repo.clone_url)
+            ants_sha=$(gh api "repos/ANTsX/ANTs/pulls/${BASH_REMATCH[1]}" -q .head.sha)
+          elif [[ -n "$ants_ref" ]]; then
+            [[ "$ants_ref" =~ ^[^[:space:]]+$ ]] || fail "bad ANTs ref '$ants_ref'"
+            ants_git=https://github.com/ANTsX/ANTs.git
+            ants_sha=$(gh api "repos/ANTsX/ANTs/commits/$ants_ref" -q .sha) ||
+              fail "no ref '$ants_ref' in ANTsX/ANTs"
+          fi
+
+          windows=$(pick "$IN_WINDOWS" WINDOWS)
+          if [[ "$windows" == true ]]; then
+            os='["ubuntu-latest","macos-latest","windows-latest"]'
+          else
+            os='["ubuntu-latest","macos-latest"]'
+          fi
+          antsrcore_check=$(pick "$IN_ANTSRCORE_CHECK" ANTSRCORE_CHECK)
+          [[ "$antsrcore_check" == false ]] || antsrcore_check=true
+
+          {
+            for v in itkr_repo itkr_sha itk_sha antsrcore_repo antsrcore_sha \
+                     ants_git ants_sha antsr_repo antsr_sha antsrcore_check; do
+              echo "$v=${!v}"
+            done
+            echo "os=$os"
+          } | tee -a "$GITHUB_OUTPUT"
+
+          # The itktag / antstag the packages pin, to show what is overridden
+          pinned() {
+            gh api "repos/$1/contents/configure?ref=$2" -q .content | base64 -d |
+              sed -n "s/^$3=\([0-9a-f]*\).*/\1/p"
+          }
+          itk_pin=$(pinned "$itkr_repo" "$itkr_sha" itktag)
+          ants_pin=$(pinned "$antsrcore_repo" "$antsrcore_sha" antstag)
+          link() { echo "[\`${2:0:10}\`](https://github.com/$1/commit/$2)"; }
+          {
+            echo "### Stack"
+            echo
+            echo "| package | built from |"
+            echo "|---|---|"
+            echo "| ITKR | $itkr_repo $(link "$itkr_repo" "$itkr_sha") |"
+            if [[ -n "$itk_sha" ]]; then
+              echo "| ITK | \`$itk_ref\` $(link InsightSoftwareConsortium/ITK "$itk_sha"), instead of ITKR's itktag \`${itk_pin:0:10}\` |"
+            else
+              echo "| ITK | ITKR's itktag $(link InsightSoftwareConsortium/ITK "$itk_pin") |"
+            fi
+            echo "| ANTsRCore | $antsrcore_repo $(link "$antsrcore_repo" "$antsrcore_sha") |"
+            if [[ -n "$ants_sha" ]]; then
+              echo "| ANTs | \`$ants_ref\` \`${ants_sha:0:10}\` from $ants_git, instead of ANTsRCore's antstag \`${ants_pin:0:10}\` |"
+            else
+              echo "| ANTs | ANTsRCore's antstag $(link ANTsX/ANTs "$ants_pin") |"
+            fi
+            echo "| ANTsR | $antsr_repo $(link "$antsr_repo" "$antsr_sha") |"
+            echo
+            echo "OS: $os. ANTsRCore R CMD check: $antsrcore_check."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  itkr:
+    name: ITKR / ${{ matrix.os }}
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 350 || 150 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        id: setup-r
+        with:
+          r-version: release
+          use-public-rspm: true
+
+      # STACK_LIB holds only the packages of the stack, so they can be passed
+      # between jobs; it comes first in R_LIBS so every R process finds them.
+      - name: Set up the stack library
+        shell: Rscript {0}
+        run: |
+          lib <- normalizePath(file.path(Sys.getenv("RUNNER_TEMP"), "stacklib"), "/", mustWork = FALSE)
+          dir.create(lib, showWarnings = FALSE)
+          cat("STACK_LIB=", lib, "\nR_LIBS=", lib, "\n", sep = "",
+              file = Sys.getenv("GITHUB_ENV"), append = TRUE)
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.plan.outputs.itkr_repo }}
+          ref: ${{ needs.plan.outputs.itkr_sha }}
+          path: itkr-src
+          persist-credentials: false
+
+      - name: Point itktag at the requested ITK commit
+        if: needs.plan.outputs.itk_sha != ''
+        shell: bash
+        env:
+          ITK_SHA: ${{ needs.plan.outputs.itk_sha }}
+        run: |
+          for f in configure configure.win; do
+            sed -i.bak "s|^itktag=.*|itktag=$ITK_SHA # set by antsx-stack-ci|" "itkr-src/$f"
+            rm -f "itkr-src/$f.bak"
+            grep -n '^itktag=' "itkr-src/$f"
+          done
+
+      - name: Read itktag
+        id: itktag
+        shell: bash
+        run: echo "itktag=$(sed -n 's/^itktag=\([0-9a-f]*\).*/\1/p' itkr-src/configure)" >> "$GITHUB_OUTPUT"
+
+      # An ITKR build takes up to hours; reuse it while ITKR and ITK are unchanged.
+      - name: Restore an ITKR built from the same commits
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/stacklib/ITKR
+          key: itkr-${{ runner.os }}-${{ runner.arch }}-r${{ steps.setup-r.outputs.installed-r-version }}-${{ needs.plan.outputs.itkr_sha }}-${{ steps.itktag.outputs.itktag }}
+
+      - name: Build and install ITKR
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: Rscript {0}
+        env:
+          MAKEFLAGS: -j4
+        run: |
+          install.packages("Rcpp", lib = Sys.getenv("R_LIBS_USER"))
+          status <- system2(file.path(R.home("bin"), "R"),
+            c("CMD", "INSTALL", paste0("--library=", Sys.getenv("STACK_LIB")), "itkr-src"))
+          if (status != 0) stop("R CMD INSTALL ITKR failed")
+
+      - name: Show the ITKR that was built
+        shell: Rscript {0}
+        env:
+          ITKTAG: ${{ steps.itktag.outputs.itktag }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        run: |
+          if (!requireNamespace("Rcpp", quietly = TRUE))
+            install.packages("Rcpp", lib = Sys.getenv("R_LIBS_USER"))
+          path <- find.package("ITKR")
+          stopifnot(startsWith(normalizePath(path, "/"), Sys.getenv("STACK_LIB")))
+          line <- sprintf("ITKR %s on %s: ITK %s, itkTag %s%s",
+            packageVersion("ITKR"), Sys.getenv("RUNNER_OS"), ITKR::itkVersion(), ITKR::itkTag(),
+            if (identical(Sys.getenv("CACHE_HIT"), "true")) " (from cache)" else "")
+          cat(line, "\n")
+          cat("- ", line, "\n", sep = "", file = Sys.getenv("GITHUB_STEP_SUMMARY"), append = TRUE)
+          if (!identical(ITKR::itkTag(), Sys.getenv("ITKTAG")))
+            stop("ITKR reports ITK ", ITKR::itkTag(), ", expected ", Sys.getenv("ITKTAG"))
+
+      # Relative paths: GNU tar on Windows reads "D:/..." as a remote host.
+      - name: Pack ITKR
+        shell: bash
+        run: |
+          cd "$STACK_LIB"
+          tar -czf itkr.tgz ITKR
+          mv itkr.tgz "$GITHUB_WORKSPACE/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itkr-${{ matrix.os }}
+          path: itkr.tgz
+          retention-days: 7
+          compression-level: 0
+
+  antsrcore:
+    name: ANTsRCore / ${{ matrix.os }}
+    needs: [plan, itkr]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 350 || 180 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+
+      - name: Set up the stack library
+        shell: Rscript {0}
+        run: |
+          lib <- normalizePath(file.path(Sys.getenv("RUNNER_TEMP"), "stacklib"), "/", mustWork = FALSE)
+          dir.create(lib, showWarnings = FALSE)
+          cat("STACK_LIB=", lib, "\nR_LIBS=", lib, "\n", sep = "",
+              file = Sys.getenv("GITHUB_ENV"), append = TRUE)
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: itkr-${{ matrix.os }}
+
+      - name: Unpack ITKR
+        shell: bash
+        run: |
+          mv itkr.tgz "$STACK_LIB/"
+          cd "$STACK_LIB" && tar -xzf itkr.tgz && rm itkr.tgz
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.plan.outputs.antsrcore_repo }}
+          ref: ${{ needs.plan.outputs.antsrcore_sha }}
+          path: antsrcore-src
+          persist-credentials: false
+
+      - name: Point antstag at the requested ANTs commit
+        if: needs.plan.outputs.ants_sha != ''
+        shell: bash
+        env:
+          ANTS_GIT: ${{ needs.plan.outputs.ants_git }}
+          ANTS_SHA: ${{ needs.plan.outputs.ants_sha }}
+        run: |
+          for f in configure configure.win; do
+            sed -i.bak -e "s|^antsgit=.*|antsgit=$ANTS_GIT|" \
+                       -e "s|^antstag=.*|antstag=$ANTS_SHA # set by antsx-stack-ci|" "antsrcore-src/$f"
+            rm -f "antsrcore-src/$f.bak"
+            grep -n '^ants\(git\|tag\)=' "antsrcore-src/$f"
+          done
+
+      # ITKR is already in STACK_LIB: drop Remotes so nothing fetches another.
+      - name: Install ANTsRCore's dependencies
+        shell: Rscript {0}
+        run: |
+          d <- "antsrcore-src/DESCRIPTION"
+          lines <- readLines(d, warn = FALSE)
+          writeLines(lines[!grepl("^Remotes:", lines)], d)
+          install.packages(c("Rcpp", "rcmdcheck", "testthat", "knitr", "rmarkdown"),
+                           lib = Sys.getenv("R_LIBS_USER"))
+          path <- normalizePath(find.package("ITKR"), "/")
+          stopifnot(startsWith(path, Sys.getenv("STACK_LIB")))
+          cat("building against ITKR", format(packageVersion("ITKR")), "ITK", ITKR::itkTag(), "from", path, "\n")
+
+      - name: R CMD check ANTsRCore
+        if: needs.plan.outputs.antsrcore_check == 'true'
+        shell: Rscript {0}
+        env:
+          MAKEFLAGS: -j4
+          _R_CHECK_FORCE_SUGGESTS_: false
+        run: |
+          rcmdcheck::rcmdcheck("antsrcore-src",
+            args = c("--no-manual", "--ignore-vignettes"),
+            build_args = c("--no-manual", "--no-build-vignettes"),
+            error_on = "error", check_dir = "check")
+          # Keep the ANTsRCore that check installed, instead of compiling again.
+          inst <- file.path("check", "ANTsRCore.Rcheck", "ANTsRCore")
+          stopifnot(file.exists(file.path(inst, "Meta", "package.rds")))
+          stopifnot(file.copy(inst, Sys.getenv("STACK_LIB"), recursive = TRUE))
+
+      - name: Install ANTsRCore
+        if: needs.plan.outputs.antsrcore_check != 'true'
+        shell: Rscript {0}
+        env:
+          MAKEFLAGS: -j4
+        run: |
+          status <- system2(file.path(R.home("bin"), "R"),
+            c("CMD", "INSTALL", paste0("--library=", Sys.getenv("STACK_LIB")), "antsrcore-src"))
+          if (status != 0) stop("R CMD INSTALL ANTsRCore failed")
+
+      - name: Show the ANTsRCore that was built
+        shell: Rscript {0}
+        run: |
+          library(ANTsRCore)
+          stopifnot(startsWith(normalizePath(find.package("ANTsRCore"), "/"), Sys.getenv("STACK_LIB")))
+          line <- sprintf("ANTsRCore %s on %s, against ITKR ITK %s",
+            packageVersion("ANTsRCore"), Sys.getenv("RUNNER_OS"), ITKR::itkTag())
+          cat(line, "\n")
+          cat("- ", line, "\n", sep = "", file = Sys.getenv("GITHUB_STEP_SUMMARY"), append = TRUE)
+
+      - name: Pack ANTsRCore
+        shell: bash
+        run: |
+          cd "$STACK_LIB"
+          tar -czf antsrcore.tgz ANTsRCore
+          mv antsrcore.tgz "$GITHUB_WORKSPACE/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: antsrcore-${{ matrix.os }}
+          path: antsrcore.tgz
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: antsrcore-check-${{ matrix.os }}
+          path: check
+          if-no-files-found: ignore
+
+  antsr:
+    name: ANTsR / ${{ matrix.os }}
+    needs: [plan, antsrcore]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.os) }}
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+
+      - name: Set up the stack library
+        shell: Rscript {0}
+        run: |
+          lib <- normalizePath(file.path(Sys.getenv("RUNNER_TEMP"), "stacklib"), "/", mustWork = FALSE)
+          dir.create(lib, showWarnings = FALSE)
+          cat("STACK_LIB=", lib, "\nR_LIBS=", lib, "\n", sep = "",
+              file = Sys.getenv("GITHUB_ENV"), append = TRUE)
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-${{ matrix.os }}"
+          merge-multiple: true
+
+      - name: Unpack ITKR and ANTsRCore
+        shell: bash
+        run: |
+          mv itkr.tgz antsrcore.tgz "$STACK_LIB/"
+          cd "$STACK_LIB"
+          for f in itkr.tgz antsrcore.tgz; do tar -xzf "$f" && rm "$f"; done
+          ls
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.plan.outputs.antsr_repo }}
+          ref: ${{ needs.plan.outputs.antsr_sha }}
+          path: antsr-src
+          persist-credentials: false
+
+      # Hard dependencies must install. Suggested packages are best effort:
+      # ANTsR's tests skip when one is missing.
+      - name: Install ANTsR's dependencies
+        shell: Rscript {0}
+        run: |
+          desc <- read.dcf("antsr-src/DESCRIPTION")
+          deps_in <- function(fields) {
+            fields <- intersect(fields, colnames(desc))
+            x <- trimws(unlist(strsplit(gsub("\\([^)]*\\)", "", desc[1, fields]), ",")))
+            setdiff(x[nzchar(x)], c("R", "ANTsRCore", "ITKR", rownames(installed.packages(priority = "base"))))
+          }
+          lib <- Sys.getenv("R_LIBS_USER")
+          hard <- deps_in(c("Depends", "Imports", "LinkingTo"))
+          install.packages(setdiff(hard, rownames(installed.packages())), lib = lib)
+          missing <- hard[!vapply(hard, requireNamespace, logical(1), quietly = TRUE)]
+          if (length(missing)) stop("could not install: ", paste(missing, collapse = ", "))
+          soft <- setdiff(deps_in("Suggests"), rownames(installed.packages()))
+          for (p in soft) tryCatch(install.packages(p, lib = lib),
+            error = function(e) message("could not install suggested package ", p))
+
+      - name: Install ANTsR
+        shell: Rscript {0}
+        run: |
+          status <- system2(file.path(R.home("bin"), "R"),
+            c("CMD", "INSTALL", paste0("--library=", Sys.getenv("STACK_LIB")), "antsr-src"))
+          if (status != 0) stop("R CMD INSTALL ANTsR failed")
+
+      - name: Run ANTsR's tests
+        shell: Rscript {0}
+        run: |
+          library(testthat)
+          library(ANTsR)
+          lib <- Sys.getenv("STACK_LIB")
+          for (p in c("ITKR", "ANTsRCore", "ANTsR"))
+            stopifnot(startsWith(normalizePath(find.package(p), "/"), lib))
+          res <- as.data.frame(test_dir("antsr-src/tests/testthat",
+            reporter = "summary", stop_on_failure = FALSE, load_package = "none"))
+          bad <- res[res$failed > 0 | res$error, c("file", "test")]
+          lines <- c(
+            "", sprintf("### ANTsR tests on %s", Sys.getenv("RUNNER_OS")), "",
+            sprintf("ITKR ITK %s, ANTsRCore %s, ANTsR %s", ITKR::itkTag(),
+              packageVersion("ANTsRCore"), packageVersion("ANTsR")), "",
+            sprintf("%d tests, %d failed, %d errors, %d skipped",
+              nrow(res), sum(res$failed > 0), sum(res$error), sum(res$skipped)),
+            if (nrow(bad)) c("", "| file | test |", "|---|---|",
+              sprintf("| %s | %s |", bad$file, gsub("|", "\\|", bad$test, fixed = TRUE)))
+          )
+          cat(lines, sep = "\n", file = Sys.getenv("GITHUB_STEP_SUMMARY"), append = TRUE)
+          cat(lines, sep = "\n")
+          if (nrow(bad)) stop(nrow(bad), " ANTsR test(s) failed")
